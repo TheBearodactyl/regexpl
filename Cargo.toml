@@ -1,0 +1,20 @@
+[package]
+name = "regexpl"
+version = "0.1.0"
+edition = "2024"
+readme = "README.md"
+keywords = ["tui", "regex"]
+categories = []
+license-file = "./LICENSE"
+repository = "https://github.com/TheBearodactyl/regexpl"
+homepage = "https://github.com/TheBearodactyl/regexpl"
+description = "A standalone version of `explore regex` from Nushell"
+
+[dependencies]
+arboard = "3.6.1"
+crossterm = "0.29.0"
+edtui = "0.11.1"
+fancy-regex = "0.17.0"
+miette = { version = "7.6.0", features = ["fancy"] }
+ratatui = "0.30.0"
+unicode-width = "0.2.2"
