@@ -1,6 +1,8 @@
 mod app;
 mod colors;
+mod explain;
 mod qref;
+mod snippets;
 mod ui;
 
 fn run() -> miette::Result<()> {

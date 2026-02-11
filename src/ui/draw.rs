@@ -1,8 +1,9 @@
 use {
     crate::{
-        app::{App, InputFocus},
+        app::{App, InputFocus, RightPanelTab},
         colors::{BG_DARK, FG_PRIMARY, styles},
         qref::QuickRefEntry,
+        snippets::SnippetEntry,
         ui::{action::determine_action, helper::build_label},
     },
     crossterm::event::{self, Event, KeyCode, KeyEventKind},
@@ -20,7 +21,7 @@ use {
         text::{Line, Span},
         widgets::{
             Block, BorderType, Borders, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
-            ScrollbarState, Widget,
+            ScrollbarState, Tabs, Widget,
         },
     },
     std::io::Stdout,
@@ -80,17 +81,13 @@ impl App {
         let inner_area = outer_block.inner(f.area());
         f.render_widget(outer_block, f.area());
 
-        if self.show_quick_ref {
-            let chunks = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Min(40), Constraint::Length(40)])
-                .split(inner_area);
+        let chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(40), Constraint::Length(44)])
+            .split(inner_area);
 
-            self.draw_main_content(f, chunks[0]);
-            self.draw_quick_ref_panel(f, chunks[1]);
-        } else {
-            self.draw_main_content(f, inner_area);
-        }
+        self.draw_main_content(f, chunks[0]);
+        self.draw_right_panel(f, chunks[1]);
 
         if self.show_help {
             self.draw_help_modal_overlay(f, f.area());
@@ -98,24 +95,243 @@ impl App {
     }
 
     fn draw_main_content(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
+        let has_substitution =
+            !self.get_replacement_input().is_empty() && self.compiled_regex.is_some();
+
+        let constraints = if has_substitution {
+            vec![
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(3),
                 Constraint::Length(1),
+                Constraint::Length(3),
+                Constraint::Length(1),
+                Constraint::Min(3),
+                Constraint::Length(1),
+                Constraint::Min(3),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ]
+        } else {
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(3),
+                Constraint::Length(1),
+                Constraint::Length(3),
                 Constraint::Length(1),
                 Constraint::Min(6),
                 Constraint::Length(1),
                 Constraint::Length(1),
-            ])
+            ]
+        };
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(constraints)
             .horizontal_margin(2)
             .split(area);
 
         self.draw_regex_section(f, chunks[1], chunks[2]);
-        self.draw_sample_section(f, chunks[4], chunks[5]);
-        self.draw_help(f, chunks[7]);
+        self.draw_replacement_section(f, chunks[3], chunks[4]);
+        self.draw_sample_section(f, chunks[5], chunks[6]);
+
+        if has_substitution {
+            self.draw_substitution_section(f, chunks[7], chunks[8]);
+            self.draw_help(f, *chunks.last().unwrap());
+        } else {
+            self.draw_help(f, *chunks.last().unwrap());
+        }
+    }
+
+    fn draw_right_panel(&mut self, f: &mut Frame, area: Rect) {
+        let focused = self.input_focus == InputFocus::RightPanel;
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(if focused {
+                styles::border_focused()
+            } else {
+                styles::border_unfocused()
+            })
+            .padding(Padding::horizontal(1));
+
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        let panel_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(inner);
+
+        let tab_titles = vec!["Quick Ref", "Explain", "Snippets"];
+        let tabs = Tabs::new(tab_titles)
+            .select(self.right_panel_tab.index())
+            .style(styles::tab_inactive())
+            .highlight_style(styles::tab_active())
+            .divider(" | ");
+
+        f.render_widget(tabs, panel_chunks[0]);
+
+        let content_area = panel_chunks[2];
+
+        match self.right_panel_tab {
+            RightPanelTab::QuickRef => self.draw_quick_ref_content(f, content_area, focused),
+            RightPanelTab::Explain => self.draw_explain_content(f, content_area),
+            RightPanelTab::Snippets => self.draw_snippets_content(f, content_area, focused),
+        }
+    }
+
+    fn draw_quick_ref_content(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
+        let visible_height = area.height as usize;
+        let visible_width = area.width;
+
+        self.quick_ref_view_height = visible_height;
+        self.quick_ref_view_width = visible_width;
+
+        if self.quick_ref_selected < self.quick_ref_scroll {
+            self.quick_ref_scroll = self.quick_ref_selected;
+        } else if self.quick_ref_selected >= self.quick_ref_scroll + visible_height {
+            self.quick_ref_scroll = self.quick_ref_selected - visible_height + 1;
+        }
+
+        let lines: Vec<Line> = self
+            .quick_ref_entries
+            .iter()
+            .enumerate()
+            .skip(self.quick_ref_scroll)
+            .take(visible_height)
+            .map(|(idx, entry)| {
+                Self::build_quick_ref_line(entry, idx, self.quick_ref_selected, focused)
+            })
+            .collect();
+
+        let paragraph = Paragraph::new(lines).scroll((0, self.quick_ref_scroll_h as u16));
+        frame.render_widget(paragraph, area);
+
+        if self.quick_ref_entries.len() > visible_height {
+            self.draw_scrollbar(
+                frame,
+                area,
+                self.quick_ref_entries.len(),
+                self.quick_ref_scroll,
+            );
+        }
+    }
+
+    fn draw_explain_content(&mut self, frame: &mut Frame, area: Rect) {
+        let visible_height = area.height as usize;
+        self.explain_view_height = visible_height;
+
+        if let Some(ref err) = self.explain_error {
+            let err_line = Line::from(vec![Span::styled(err.clone(), styles::status_error())]);
+            frame.render_widget(Paragraph::new(vec![err_line]), area);
+            return;
+        }
+
+        if self.explain_lines.is_empty() {
+            let hint = Line::from(vec![Span::styled(
+                "Enter a regex to see its explanation",
+                styles::unfocused(),
+            )]);
+            frame.render_widget(Paragraph::new(vec![hint]), area);
+            return;
+        }
+
+        let max_scroll = self.explain_lines.len().saturating_sub(visible_height);
+        self.explain_scroll = self.explain_scroll.min(max_scroll);
+
+        let lines: Vec<Line> = self
+            .explain_lines
+            .iter()
+            .skip(self.explain_scroll)
+            .take(visible_height)
+            .map(|entry| {
+                let indent = "  ".repeat(entry.depth);
+                let frag_span = if entry.regex_fragment.is_empty() {
+                    Span::styled("", Style::default())
+                } else {
+                    Span::styled(format!("{} ", entry.regex_fragment), styles::focused())
+                };
+                let desc_span = Span::styled(entry.description.clone(), styles::unfocused());
+                Line::from(vec![Span::raw(indent), frag_span, desc_span])
+            })
+            .collect();
+
+        let paragraph = Paragraph::new(lines).scroll((0, self.explain_scroll_h as u16));
+        frame.render_widget(paragraph, area);
+
+        if self.explain_lines.len() > visible_height {
+            self.draw_scrollbar(frame, area, self.explain_lines.len(), self.explain_scroll);
+        }
+    }
+
+    fn draw_snippets_content(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
+        let visible_height = area.height as usize;
+        self.snippet_view_height = visible_height;
+
+        if self.snippet_selected < self.snippet_scroll {
+            self.snippet_scroll = self.snippet_selected;
+        } else if self.snippet_selected >= self.snippet_scroll + visible_height {
+            self.snippet_scroll = self.snippet_selected - visible_height + 1;
+        }
+
+        let lines: Vec<Line> = self
+            .snippet_entries
+            .iter()
+            .enumerate()
+            .skip(self.snippet_scroll)
+            .take(visible_height)
+            .map(|(idx, entry)| {
+                Self::build_snippet_line(entry, idx, self.snippet_selected, focused)
+            })
+            .collect();
+
+        frame.render_widget(Paragraph::new(lines), area);
+
+        if self.snippet_entries.len() > visible_height {
+            self.draw_scrollbar(frame, area, self.snippet_entries.len(), self.snippet_scroll);
+        }
+    }
+
+    pub fn build_snippet_line(
+        entry: &SnippetEntry,
+        idx: usize,
+        selected: usize,
+        focused: bool,
+    ) -> Line<'static> {
+        const NAME_WIDTH: usize = 16;
+
+        match entry {
+            SnippetEntry::Category(name) => Line::from(vec![Span::styled(
+                format!("─ {} ──────────────────────────", name),
+                styles::category_header(),
+            )]),
+            SnippetEntry::Item(snippet) => {
+                let is_selected = idx == selected && focused;
+                let name = format!("{:<width$}", snippet.name, width = NAME_WIDTH);
+
+                if is_selected {
+                    Line::from(vec![
+                        Span::styled(name, styles::selected_bold()),
+                        Span::styled(" ", styles::selected()),
+                        Span::styled(snippet.description.to_string(), styles::selected()),
+                        Span::styled("          ", styles::selected()),
+                    ])
+                } else {
+                    Line::from(vec![
+                        Span::styled(name, styles::focused()),
+                        Span::styled(" ", styles::unfocused()),
+                        Span::styled(snippet.description.to_string(), styles::unfocused()),
+                    ])
+                }
+            }
+        }
     }
 
     pub fn draw_regex_section(&mut self, frame: &mut Frame, label_area: Rect, input_area: Rect) {
@@ -136,7 +352,7 @@ impl App {
         frame.render_widget(Paragraph::new(label), label_area);
 
         let border_style = if focused {
-            if self.regex_error.is_none() {
+            if self.regex_error.is_some() {
                 styles::border_error()
             } else {
                 styles::border_focused()
@@ -172,6 +388,62 @@ impl App {
         }
     }
 
+    pub fn draw_replacement_section(
+        &mut self,
+        frame: &mut Frame,
+        label_area: Rect,
+        input_area: Rect,
+    ) {
+        let focused = self.input_focus == InputFocus::Replacement;
+
+        let status: Option<(String, Style)> = if let Some(ref err) = self.substitution_error {
+            Some((format!("error: {}", err), styles::status_error()))
+        } else if !self.substitution_result.is_empty() {
+            Some(("active".to_string(), styles::status_success()))
+        } else {
+            None
+        };
+
+        let label = build_label("Replacement", focused, status);
+        frame.render_widget(Paragraph::new(label), label_area);
+
+        let border_style = if focused {
+            if self.substitution_error.is_some() {
+                styles::border_error()
+            } else {
+                styles::border_focused()
+            }
+        } else {
+            styles::border_unfocused()
+        };
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(border_style)
+            .padding(Padding::horizontal(1));
+
+        let content = block.inner(input_area);
+        let theme = EditorTheme::default()
+            .block(block)
+            .base(Style::default())
+            .hide_cursor()
+            .hide_status_line();
+
+        EditorView::new(&mut self.replacement_input)
+            .theme(theme)
+            .render(input_area, frame.buffer_mut());
+
+        if focused {
+            let cursor_col = self.replacement_input.cursor.col;
+            let cursor_row = self.replacement_input.cursor.row;
+            frame.set_cursor_position((
+                content.x + cursor_col as u16,
+                content.y + cursor_row as u16,
+            ));
+        }
+    }
+
     pub fn draw_sample_section(&mut self, frame: &mut Frame, label_area: Rect, content_area: Rect) {
         let focused = self.input_focus == InputFocus::Sample;
 
@@ -181,7 +453,6 @@ impl App {
             } else {
                 format!("{} matches", self.match_count)
             };
-
             Some((text, styles::separator()))
         } else if self.compiled_regex.is_some() {
             Some(("no matches".to_string(), styles::status_warning()))
@@ -190,7 +461,6 @@ impl App {
         };
 
         let label = crate::ui::helper::build_label("Test String", focused, status);
-
         frame.render_widget(Paragraph::new(label), label_area);
 
         let block = Block::default()
@@ -236,21 +506,158 @@ impl App {
         );
 
         let paragraph = Paragraph::new(viewport).scroll((0, self.sample_scroll_h));
-
         frame.render_widget(paragraph, content);
 
         if focused {
             let rel_row = cursor_row.saturating_sub(self.sample_scroll_v as usize);
             let rel_col = cursor_col.saturating_sub(self.sample_scroll_h as usize);
 
-            if rel_col < content.height as usize && rel_col < content.width as usize {
+            if rel_col < content.width as usize && rel_row < content.height as usize {
                 frame.set_cursor_position((content.x + rel_col as u16, content.y + rel_row as u16));
             }
         }
     }
 
+    pub fn draw_substitution_section(
+        &mut self,
+        frame: &mut Frame,
+        label_area: Rect,
+        content_area: Rect,
+    ) {
+        let label = build_label(
+            "Substitution Result",
+            false,
+            Option::<(String, Style)>::None,
+        );
+        frame.render_widget(Paragraph::new(label), label_area);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(styles::border_unfocused())
+            .padding(Padding::horizontal(1));
+
+        let content = block.inner(content_area);
+        self.substitution_view_height = content.height;
+        frame.render_widget(block, content_area);
+
+        if let Some(ref err) = self.substitution_error {
+            let err_line = Line::from(vec![Span::styled(err.clone(), styles::status_error())]);
+            frame.render_widget(Paragraph::new(vec![err_line]), content);
+            return;
+        }
+
+        if self.substitution_result.is_empty() {
+            let hint = Line::from(vec![Span::styled(
+                "Enter a replacement pattern to see results",
+                styles::unfocused(),
+            )]);
+            frame.render_widget(Paragraph::new(vec![hint]), content);
+            return;
+        }
+
+        let result_lines = self.get_substitution_highlighted_text();
+        let visible_height = content.height as usize;
+
+        self.substitution_scroll_v = crate::ui::helper::calculate_viewport_scroll(
+            0,
+            self.substitution_scroll_v,
+            visible_height,
+            result_lines.lines.len(),
+        );
+
+        let viewport = crate::ui::helper::extract_viewport_text(
+            result_lines,
+            self.substitution_scroll_v,
+            visible_height,
+        );
+
+        frame.render_widget(Paragraph::new(viewport), content);
+    }
+
+    fn get_substitution_highlighted_text(&self) -> ratatui::text::Text<'static> {
+        let sample = self.get_sample_text();
+        let result = &self.substitution_result;
+        let Some(ref regex) = self.compiled_regex else {
+            return ratatui::text::Text::from(result.clone());
+        };
+
+        let mut lines: Vec<Line> = Vec::new();
+        let mut highlights: Vec<(usize, usize)> = Vec::new();
+
+        let mut offset: isize = 0;
+
+        if let Ok(captures_iter) = regex.captures_iter(&sample).collect::<Result<Vec<_>, _>>() {
+            let replacement = self.get_replacement_input();
+            for caps in &captures_iter {
+                if let Some(m) = caps.get(0) {
+                    let match_start = m.start();
+                    let matched_text = m.as_str();
+
+                    let mut expanded = String::new();
+                    caps.expand(&replacement, &mut expanded);
+
+                    let result_start = (match_start as isize + offset) as usize;
+                    let result_end = result_start + expanded.len();
+
+                    if expanded != matched_text {
+                        highlights.push((result_start, result_end));
+                    }
+
+                    offset += expanded.len() as isize - matched_text.len() as isize;
+                }
+            }
+        }
+
+        if highlights.is_empty() {
+            return ratatui::text::Text::from(result.clone());
+        }
+
+        let mut current_line = Line::from("");
+
+        let mut all_boundaries: Vec<(usize, bool)> = Vec::new();
+        for &(start, end) in &highlights {
+            all_boundaries.push((start, true));
+            all_boundaries.push((end, false));
+        }
+        all_boundaries.sort_by_key(|&(p, _)| p);
+
+        let mut in_highlight = false;
+        let mut boundary_idx = 0;
+
+        for (char_byte_pos, ch) in result.char_indices() {
+            while boundary_idx < all_boundaries.len()
+                && all_boundaries[boundary_idx].0 <= char_byte_pos
+            {
+                in_highlight = all_boundaries[boundary_idx].1;
+                boundary_idx += 1;
+            }
+
+            if ch == '\n' {
+                lines.push(current_line);
+                current_line = Line::from("");
+            } else {
+                let style = if in_highlight {
+                    styles::substitution_new()
+                } else {
+                    Style::default()
+                };
+                current_line.push_span(Span::styled(ch.to_string(), style));
+            }
+        }
+        lines.push(current_line);
+
+        ratatui::text::Text::from(lines)
+    }
+
     pub fn draw_help(&mut self, frame: &mut Frame, area: Rect) {
         let sep = Span::styled("  •  ", styles::separator());
+
+        let tab_label = match self.right_panel_tab {
+            RightPanelTab::QuickRef => "Quick Ref ",
+            RightPanelTab::Explain => "Explain ",
+            RightPanelTab::Snippets => "Snippets ",
+        };
 
         let mut spans = vec![
             Self::help_key("Tab"),
@@ -260,14 +667,10 @@ impl App {
             Self::help_desc(" Focus Regex"),
             sep.clone(),
             Self::help_key("Ctrl+C"),
-            Self::help_desc(" Copy from the focused field"),
+            Self::help_desc(" Copy"),
             sep.clone(),
-            Self::help_key("F1"),
-            Self::help_desc(if self.show_quick_ref {
-                " Hide Quick Ref"
-            } else {
-                " Quick Ref"
-            }),
+            Self::help_key("F1/F3"),
+            Self::help_desc(" Panel Tab"),
             sep.clone(),
             Self::help_key("F2"),
             Self::help_desc(" Help"),
@@ -276,75 +679,38 @@ impl App {
             Self::help_desc(" Exit"),
         ];
 
-        if self.show_quick_ref && self.input_focus == InputFocus::QuickRef {
+        if self.input_focus == InputFocus::RightPanel {
             spans.push(sep);
-            spans.push(Self::help_key("↑↓"));
-            spans.push(Self::help_desc(" Navigate"));
-            spans.push(Span::styled("  ", styles::separator()));
-            spans.push(Self::help_key("←→"));
-            spans.push(Self::help_desc(" Scroll"));
-            spans.push(Span::styled("  ", styles::separator()));
-            spans.push(Self::help_key("Enter"));
-            spans.push(Self::help_desc(" Insert"));
+            spans.push(Span::styled(tab_label, styles::unfocused()));
+            match self.right_panel_tab {
+                RightPanelTab::QuickRef => {
+                    spans.push(Self::help_key("↑↓"));
+                    spans.push(Self::help_desc(" Nav"));
+                    spans.push(Span::styled("  ", styles::separator()));
+                    spans.push(Self::help_key("Enter"));
+                    spans.push(Self::help_desc(" Insert"));
+                }
+                RightPanelTab::Explain => {
+                    spans.push(Self::help_key("↑/↓/←/→"));
+                    spans.push(Self::help_desc(" Scroll"));
+                    spans.push(Span::styled("  ", styles::separator()));
+                    spans.push(Self::help_key("Home"));
+                    spans.push(Self::help_desc(" Reset H-Scroll"));
+                }
+                RightPanelTab::Snippets => {
+                    spans.push(Self::help_key("↑/↓"));
+                    spans.push(Self::help_desc(" Nav"));
+                    spans.push(Span::styled("  ", styles::separator()));
+                    spans.push(Self::help_key("Enter"));
+                    spans.push(Self::help_desc(" Append"));
+                    spans.push(Span::styled("  ", styles::separator()));
+                    spans.push(Self::help_key("s"));
+                    spans.push(Self::help_desc(" Load Sample"));
+                }
+            }
         }
 
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
-    pub fn draw_quick_ref_panel(&mut self, frame: &mut Frame, area: Rect) {
-        let focused = self.input_focus == InputFocus::QuickRef;
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(if focused {
-                styles::border_focused()
-            } else {
-                styles::border_unfocused()
-            })
-            .title(Line::from(vec![Span::styled(
-                " Quick Reference ",
-                styles::focused(),
-            )]))
-            .title_alignment(Alignment::Center)
-            .padding(Padding::horizontal(1));
-
-        let inner = block.inner(area);
-        let visible_height = inner.height as usize;
-        let visible_width = inner.width;
-
-        frame.render_widget(block, area);
-
-        self.quick_ref_view_height = visible_height;
-        self.quick_ref_view_width = visible_width;
-
-        if self.quick_ref_selected < self.quick_ref_scroll {
-            self.quick_ref_scroll = self.quick_ref_selected;
-        } else if self.quick_ref_selected >= self.quick_ref_scroll + visible_height {
-            self.quick_ref_scroll = self.quick_ref_selected - visible_height + 1;
-        }
-
-        let lines: Vec<Line> = self
-            .quick_ref_entries
-            .iter()
-            .enumerate()
-            .skip(self.quick_ref_scroll)
-            .take(visible_height)
-            .map(|(idx, entry)| {
-                Self::build_quick_ref_line(entry, idx, self.quick_ref_selected, focused)
-            })
-            .collect();
-
-        let paragraph = Paragraph::new(lines).scroll((0, self.quick_ref_scroll_h as u16));
-        frame.render_widget(paragraph, inner);
-
-        if self.quick_ref_entries.len() > visible_height {
-            self.draw_scrollbar(
-                frame,
-                area,
-                self.quick_ref_entries.len(),
-                self.quick_ref_scroll,
-            );
-        }
     }
 
     pub fn build_quick_ref_line(
@@ -396,10 +762,10 @@ impl App {
         let mut state = ScrollbarState::new(total).position(position);
 
         let scrollbar_area = Rect {
-            x: area.x + area.width - 2,
-            y: area.y + 1,
+            x: area.x + area.width.saturating_sub(1),
+            y: area.y,
             width: 1,
-            height: area.height.saturating_sub(2),
+            height: area.height,
         };
 
         frame.render_stateful_widget(scrollbar, scrollbar_area, &mut state);
@@ -410,36 +776,44 @@ impl App {
             "Global Shortcuts",
             "  Ctrl+Q       Exit",
             "  F2           Toggle Help",
-            "  F1           Toggle Quick Ref",
-            "  Tab          Switch Focus",
+            "  F1           Next Panel Tab",
+            "  F3           Prev Panel Tab",
+            "  Tab          Cycle Focus (Regex > Replace > Sample > Panel)",
             "  Esc          Focus Regex",
+            "  Ctrl+C       Copy from focused field",
             "",
-            "Quick Reference Panel",
-            "  ↑↓ / jk      Navigate",
-            "  ←→ / hl      Scroll",
-            "  Enter        Insert",
-            "  PgUp/PgDn    Page Scroll",
-            "  Home         Scroll to Start",
+            "Right Panel (Quick Ref tab)",
+            "  ↑/↓/j/k      Navigate items",
+            "  ←/→/h/l      Scroll horizontally",
+            "  Enter        Insert selected into regex",
+            "  PgUp/PgDn    Page scroll",
+            "  Home         Scroll to start",
             "",
-            "Regex Pattern Pane (single line)",
+            "Right Panel (Snippets tab)",
+            "  ↑/↓/j/k      Navigate snippets",
+            "  Enter        Append snippet to regex",
+            "  s            Load snippet's sample text",
+            "  PgUp/PgDn    Page scroll",
+            "",
+            "Right Panel (Explain tab)",
+            "  ↑/↓/j/k      Scroll explanation",
+            "  PgUp/PgDn    Page scroll",
+            "",
+            "Regex / Replacement Panes (single line)",
             "  ←→                    Move cursor",
-            "  Ctrl+F/B              Forward/Back char",
             "  Ctrl+A/E              Line head/end",
             "  Alt+F/B               Forward/Back word",
-            "  Backspace/Ctrl+H      Delete char before",
-            "  Delete/Ctrl+D         Delete char after",
+            "  Backspace/Delete      Delete char",
             "  Ctrl+K                Delete to line end",
-            "  Alt+U                 Delete to line head",
-            "  Alt+Backspace         Delete word before",
-            "  Alt+D                 Delete word after",
             "  Ctrl+U                Undo",
             "  Ctrl+R                Redo",
-            "  Ctrl+V / Ctrl+Y       Paste from clipboard",
-            "  Ctrl+C                Copy from focused field",
+            "  Ctrl+V                Paste",
             "",
-            "Test String Pane (multi-line) (same as above plus:)",
+            "Test String Pane (multi-line, same as above plus:)",
             "  Ctrl+N/P              Next/Previous line",
-            "  Enter/Ctrl+J          Insert newline",
+            "  Enter                 Insert newline",
+            "",
+            "Replacement supports $1, $2, ${name} for group substitution",
             "",
             "Press any key to close",
         ];

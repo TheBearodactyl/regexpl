@@ -98,4 +98,16 @@ pub mod styles {
     pub fn modal_desc() -> Style {
         Style::new().fg(FG_LIGHT)
     }
+
+    pub fn tab_active() -> Style {
+        Style::new().fg(ACCENT).bold()
+    }
+
+    pub fn tab_inactive() -> Style {
+        Style::new().fg(FG_MUTED)
+    }
+
+    pub fn substitution_new() -> Style {
+        Style::new().fg(SUCCESS)
+    }
 }

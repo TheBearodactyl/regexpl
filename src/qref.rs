@@ -397,6 +397,7 @@ pub static QUICK_REF_CATEGORIES: &[QuickRefCategory] = &[
             },
             QuickRefItem {
                 syntax: "(?s)",
+
                 description: "Dotall (. matches newlines)",
                 insert: "(?s)",
             },
