@@ -12,7 +12,8 @@ pub enum KeyAction {
     ShowHelp,
     CloseHelp,
     Copy,
-    SwitchFocus,
+    SwitchFocusForward,
+    SwitchFocusBack,
     FocusRegex,
     NextRightTab,
     PrevRightTab,
@@ -69,8 +70,12 @@ pub fn determine_action(app: &App, key: &event::KeyEvent) -> KeyAction {
         return determine_right_panel_action(app, key);
     }
 
-    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-        return KeyAction::SwitchFocus;
+    if matches!(key.code, KeyCode::Tab) {
+        return KeyAction::SwitchFocusForward;
+    }
+
+    if matches!(key.code, KeyCode::BackTab) {
+        return KeyAction::SwitchFocusBack;
     }
 
     if key.code == KeyCode::Esc {
@@ -154,7 +159,8 @@ pub fn determine_action(app: &App, key: &event::KeyEvent) -> KeyAction {
 fn determine_right_panel_action(app: &App, key: &event::KeyEvent) -> KeyAction {
     match key.code {
         KeyCode::Esc => return KeyAction::FocusRegex,
-        KeyCode::Tab | KeyCode::BackTab => return KeyAction::SwitchFocus,
+        KeyCode::Tab => return KeyAction::SwitchFocusForward,
+        KeyCode::BackTab => return KeyAction::SwitchFocusBack,
         _ => {}
     }
 
@@ -193,18 +199,31 @@ fn determine_right_panel_action(app: &App, key: &event::KeyEvent) -> KeyAction {
 }
 
 impl KeyAction {
+    fn cycle_focus(focus: InputFocus, back: bool) -> InputFocus {
+        // regex -> replacement -> sample -> right panel -> regex
+        // back: regex -> right panel -> sample -> replacement -> regex
+        match focus {
+            InputFocus::Regex if back => InputFocus::RightPanel,
+            InputFocus::RightPanel if back => InputFocus::Sample,
+            InputFocus::Sample if back => InputFocus::Replacement,
+            InputFocus::Replacement if back => InputFocus::Regex,
+            InputFocus::Regex => InputFocus::Replacement,
+            InputFocus::Replacement => InputFocus::Sample,
+            InputFocus::Sample => InputFocus::RightPanel,
+            InputFocus::RightPanel => InputFocus::Regex,
+        }
+    }
+
     pub fn execute(&self, app: &mut App, event_handler: &mut EditorEventHandler) -> bool {
         match self {
             KeyAction::Quit => return true,
             KeyAction::ShowHelp => app.toggle_help(),
             KeyAction::CloseHelp => app.show_help = false,
-            KeyAction::SwitchFocus => {
-                app.input_focus = match app.input_focus {
-                    InputFocus::Regex => InputFocus::Replacement,
-                    InputFocus::Replacement => InputFocus::Sample,
-                    InputFocus::Sample => InputFocus::RightPanel,
-                    InputFocus::RightPanel => InputFocus::Regex,
-                }
+            KeyAction::SwitchFocusForward => {
+                app.input_focus = Self::cycle_focus(app.input_focus, false);
+            }
+            KeyAction::SwitchFocusBack => {
+                app.input_focus = Self::cycle_focus(app.input_focus, true);
             }
             KeyAction::FocusRegex => {
                 app.input_focus = InputFocus::Regex;

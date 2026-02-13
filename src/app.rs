@@ -334,7 +334,7 @@ impl App {
             };
 
             let fragment = &sample_text[start..end];
-            for (idx, part) in fragment.split('\n').enumerate() {
+            for (idx, part) in fragment.split("\n").enumerate() {
                 if idx > 0 {
                     lines.push(current_line);
                     current_line = Line::from("");
